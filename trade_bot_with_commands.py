@@ -20,6 +20,8 @@ import tensorflow as tf
 from tensorflow import keras
 import importlib
 import sys
+import logging
+from logging.handlers import RotatingFileHandler
 
 # Import the new agent
 try:
@@ -36,6 +38,74 @@ except ImportError:
 import joblib
 
 # ============================================
+# LOGGING CONFIGURATION
+# ============================================
+def setup_logging():
+    """Configure logging with rotation and levels"""
+    log_dir = 'logs'
+    os.makedirs(log_dir, exist_ok=True)
+    
+    # Create logger
+    logger = logging.getLogger('trading_bot')
+    logger.setLevel(logging.DEBUG)
+    
+    # Remove existing handlers
+    logger.handlers = []
+    
+    # Console handler (INFO and above)
+    console_handler = logging.StreamHandler()
+    console_handler.setLevel(logging.INFO)
+    console_formatter = logging.Formatter('%(asctime)s - %(name)s - %(levelname)s - %(message)s')
+    console_handler.setFormatter(console_formatter)
+    logger.addHandler(console_handler)
+    
+    # File handler (DEBUG and above, with rotation)
+    file_handler = RotatingFileHandler(
+        os.path.join(log_dir, 'trading_bot.log'),
+        maxBytes=10*1024*1024,  # 10MB
+        backupCount=5
+    )
+    file_handler.setLevel(logging.DEBUG)
+    file_formatter = logging.Formatter(
+        '%(asctime)s - %(name)s - %(levelname)s - %(funcName)s:%(lineno)d - %(message)s'
+    )
+    file_handler.setFormatter(file_formatter)
+    logger.addHandler(file_handler)
+    
+    # Error file handler (ERROR and above)
+    error_handler = RotatingFileHandler(
+        os.path.join(log_dir, 'trading_bot_errors.log'),
+        maxBytes=10*1024*1024,  # 10MB
+        backupCount=5
+    )
+    error_handler.setLevel(logging.ERROR)
+    error_handler.setFormatter(file_formatter)
+    logger.addHandler(error_handler)
+    
+    return logger
+
+# Initialize logging
+logger = setup_logging()
+
+# Use shared security helper (centralized implementation)
+try:
+    from utils.security import log_security_event
+except Exception:
+    # Fallback in the rare case the helper cannot be imported
+    def log_security_event(event, details, level='info'):
+        msg = f"[SECURITY] {event} - {details}"
+        try:
+            if level == 'warning':
+                logger.warning(msg)
+            elif level == 'error':
+                logger.error(msg)
+            else:
+                logger.info(msg)
+        except Exception:
+            print(msg)
+
+
+# ============================================
 # API CREDENTIALS (from environment variables)
 # ============================================
 # Load environment variables
@@ -43,8 +113,8 @@ try:
     from dotenv import load_dotenv
     load_dotenv()
 except ImportError:
-    print("⚠ python-dotenv not installed. Install with: pip install python-dotenv")
-    print("⚠ Continuing without .env file support...")
+    logger.warning("python-dotenv not installed. Install with: pip install python-dotenv")
+    logger.warning("Continuing without .env file support...")
 
 # Get credentials from environment variables
 alpaca_api_key = os.getenv('ALPACA_API_KEY')
@@ -55,19 +125,24 @@ telegram_chat_id = os.getenv('TELEGRAM_CHAT_ID')
 # Validate required credentials - no hardcoded fallbacks for security
 # All keys must be set in .env file
 if not alpaca_api_key:
+    logger.error("ALPACA_API_KEY not set. Please set it in .env file")
     raise ValueError("❌ ALPACA_API_KEY not set. Please set it in .env file")
 if not alpaca_secret_key:
+    logger.error("ALPACA_SECRET_KEY not set. Please set it in .env file")
     raise ValueError("❌ ALPACA_SECRET_KEY not set. Please set it in .env file")
 if not telegram_bot_token:
+    logger.error("TELEGRAM_BOT_TOKEN not set. Please set it in .env file")
     raise ValueError("❌ TELEGRAM_BOT_TOKEN not set. Please set it in .env file")
 if not telegram_chat_id:
+    logger.error("TELEGRAM_CHAT_ID not set. Please set it in .env file")
     raise ValueError("❌ TELEGRAM_CHAT_ID not set. Please set it in .env file")
 
 # Validate required credentials
 if not all([alpaca_api_key, alpaca_secret_key, telegram_bot_token, telegram_chat_id]):
+    logger.error("Missing required API credentials")
     raise ValueError("❌ Missing required API credentials. Please set environment variables or check configuration.")
 
-print("✓ API keys and tokens have been configured.")
+logger.info("API keys and tokens have been configured")
 
 # ============================================
 # GLOBAL STATE VARIABLES
@@ -81,6 +156,32 @@ bot_start_time = datetime.datetime.now()
 # Daily loss tracking for kill-switch
 daily_start_equity = None
 daily_start_date = None
+
+def start_main_loop():
+    """Set flags and (re)start the main trading loop in a background thread.
+
+    This is the centralized starter used by /start and initial auto-start logic.
+    If the main loop thread is already running, this is a no-op.
+    """
+    global bot_running, bot_paused, main_loop_thread
+
+    # If a thread already exists and is alive, don't start another
+    try:
+        if main_loop_thread is not None and main_loop_thread.is_alive():
+            print("▶️ Main loop already running.")
+            return
+    except Exception:
+        # In case thread object is invalid, continue and recreate
+        main_loop_thread = None
+
+    bot_running = True
+    bot_paused = False
+
+    # Spawn the thread that runs the main loop
+    main_loop_thread = threading.Thread(target=main_bot_loop, daemon=False)
+    main_loop_thread.start()
+    print("▶️ Main trading loop started in background thread.")
+
 
 # Model global variables
 model = None
@@ -96,6 +197,8 @@ pending_strategy_logic = None
 active_strategy_text = None
 pending_trade_signal = None  # To store the trade details waiting for confirmation
 custom_strategy_active = False
+# Thread handle for the main loop so we can restart it
+main_loop_thread = None
 
 # ============================================
 # DYNAMIC STRATEGY FUNCTIONS
@@ -179,6 +282,44 @@ def execute_custom_strategy(symbol='SPY'):
         return "HOLD"
 
 # ============================================
+# RATE LIMITING AND INPUT VALIDATION
+# ============================================
+# Rate limiting for Telegram commands
+command_rate_limits = {}  # {user_id: [timestamps]}
+MAX_COMMANDS_PER_MINUTE = 10
+MAX_MESSAGE_LENGTH = 1000
+
+def check_rate_limit(user_id):
+    """Check if user has exceeded rate limit"""
+    now = time.time()
+    if user_id not in command_rate_limits:
+        command_rate_limits[user_id] = []
+    
+    # Remove commands older than 1 minute
+    command_rate_limits[user_id] = [ts for ts in command_rate_limits[user_id] if now - ts < 60]
+    
+    # Check limit
+    if len(command_rate_limits[user_id]) >= MAX_COMMANDS_PER_MINUTE:
+        return False
+    
+    # Add current command
+    command_rate_limits[user_id].append(now)
+    return True
+
+def sanitize_input(text):
+    """Sanitize user input"""
+    if not text:
+        return None
+    
+    # Remove control characters except newlines
+    text = ''.join(char if char.isprintable() or char == '\n' else ' ' for char in text)
+    
+    # Limit length
+    text = text.strip()[:MAX_MESSAGE_LENGTH]
+    
+    return text if text else None
+
+# ============================================
 # COMMAND HANDLING
 # ============================================
 
@@ -208,7 +349,7 @@ def handle_text_message(text):
         send_telegram_buttons(reply, btns)
     else:
         # Just chat
-        print(f"🔍 DEBUG: Not a strategy or logic is None/empty. is_strategy={is_strategy}, logic={logic}")
+        logger.debug(f"Not a strategy or logic is None/empty. is_strategy={is_strategy}, logic={logic}")
         send_telegram_message(reply)
 
 def handle_confirm_command():
@@ -753,10 +894,23 @@ def handle_resume_command():
     return "▶️ Trading resumed!"
 
 def handle_stop_command():
-    """Handle /stop command - stop the bot"""
-    global bot_running
+    """Handle /stop command - stop the bot (stops trading but keeps Telegram listener alive)
+
+    This sets bot_running=False so the main trading loop will stop. The Telegram
+    command listener will continue running so you can restart the bot with
+    the /start command.
+    """
+    global bot_running, bot_paused
     bot_running = False
-    return "🛑 Bot is stopping... Goodbye!"
+    bot_paused = True
+    return "🛑 Trading stopped. Use /start to restart the bot or /resume to unpause."
+
+
+def handle_start_command():
+    """Handle /start command - start or restart the main trading loop"""
+    # start_main_loop will set bot_running True and spawn the main loop thread if needed
+    start_main_loop()
+    return "▶️ Bot starting (or already running)."
 
 def handle_help_command():
     """Handle /help command - show available commands"""
@@ -785,7 +939,7 @@ def telegram_command_listener():
     print("🎧 Telegram command listener started...")
     offset = None
     
-    while bot_running:
+    while True:
         try:
             updates = get_telegram_updates(offset)
             
@@ -1084,7 +1238,7 @@ def telegram_command_listener():
             time.sleep(1)  # Small delay between polls
             
         except Exception as e:
-            print(f"Error in command listener: {e}")
+            logger.error(f"Error in command listener: {e}", exc_info=True)
             time.sleep(5)
 
 # ============================================
@@ -1171,8 +1325,9 @@ def check_daily_loss_limit():
         
         daily_loss_pct = (daily_start_equity - current_equity) / daily_start_equity
         
-        # Kill-switch: stop trading if loss exceeds 2%
-        if daily_loss_pct > 0.02:
+        # Kill-switch: stop trading if loss meets or exceeds 2%
+        # Use >= so a 2.00% loss triggers the kill-switch per policy/tests
+        if daily_loss_pct >= 0.02:
             print(f"🛑 DAILY LOSS KILL-SWITCH ACTIVATED: {daily_loss_pct:.2%} loss (limit: 2%)")
             return True
         
@@ -1565,5 +1720,16 @@ if __name__ == "__main__":
     print("⏰ Stops only on /stop command or manual kill")
     print("="*50 + "\n")
     
-    # Start main bot loop
-    main_bot_loop()
+    # Start main bot loop (in background thread)
+    start_main_loop()
+
+    # Keep main thread alive and respond to keyboard interrupts
+    try:
+        while True:
+            time.sleep(60)
+    except KeyboardInterrupt:
+        print("\n🛑 Shutdown requested by user. Stopping bot...")
+        bot_running = False
+        bot_paused = True
+        # Give threads a moment to finish
+        time.sleep(2)
