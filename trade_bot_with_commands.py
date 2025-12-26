@@ -1190,6 +1190,37 @@ def telegram_command_listener():
                         elif data == 'cancel_strategy':
                             pending_strategy_logic = None
                             send_telegram_message("❌ Strategy setup cancelled.")
+
+                        elif data == 'start_bot':
+                            # Start/restart the main trading loop
+                            try:
+                                start_main_loop()
+                                send_telegram_message('▶️ Bot starting (via button)...')
+                                requests.post(f"https://api.telegram.org/bot{telegram_bot_token}/answerCallbackQuery", 
+                                              json={"callback_query_id": cq_id, "text": "Bot starting..."})
+                                log_security_event('MANUAL_START', f'User {sender_id} triggered start via button')
+                            except Exception as e:
+                                send_telegram_message(f"❌ Failed to start bot: {e}")
+                                requests.post(f"https://api.telegram.org/bot{telegram_bot_token}/answerCallbackQuery", 
+                                              json={"callback_query_id": cq_id, "text": "Failed to start"})
+                                log_security_event('START_FAILED', str(e), level='error')
+                            continue
+
+                        elif data == 'resume_bot':
+                            try:
+                                bot_paused = False
+                                if not (main_loop_thread and main_loop_thread.is_alive()):
+                                    start_main_loop()
+                                send_telegram_message('▶️ Bot resumed (via button).')
+                                requests.post(f"https://api.telegram.org/bot{telegram_bot_token}/answerCallbackQuery", 
+                                              json={"callback_query_id": cq_id, "text": "Bot resumed"})
+                                log_security_event('MANUAL_RESUME', f'User {sender_id} resumed bot via button')
+                            except Exception as e:
+                                send_telegram_message(f"❌ Failed to resume bot: {e}")
+                                requests.post(f"https://api.telegram.org/bot{telegram_bot_token}/answerCallbackQuery", 
+                                              json={"callback_query_id": cq_id, "text": "Failed to resume"})
+                                log_security_event('RESUME_FAILED', str(e), level='error')
+                            continue
                         
                         # Acknowledge callback (show loading indicator for test_strategy)
                         if data == 'test_strategy':
@@ -1206,6 +1237,14 @@ def telegram_command_listener():
                             # ... (Standard command logic)
                         if text == '/status':
                             response = handle_status_command()
+                            # If the bot is stopped or paused, include a Start/Resume button
+                            if not bot_running or bot_paused:
+                                btns = {"inline_keyboard": [[
+                                    {"text": "▶️ Start", "callback_data": "start_bot"},
+                                    {"text": "▶️ Resume", "callback_data": "resume_bot"}
+                                ]]}
+                                send_telegram_photo_buttons(response, None, btns) if False else send_telegram_buttons(response, btns)
+                                continue
                         elif text == '/account':
                             response = handle_account_command()
                         elif text == '/positions':
