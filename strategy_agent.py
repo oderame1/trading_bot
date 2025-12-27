@@ -374,20 +374,18 @@ def convert_to_pandas_query(strategy_text, allow_complex=False):
     # Define available columns (matching what's actually in the DataFrame)
     available_columns = [
         'close', 'open', 'high', 'low', 'volume',
-        'SMA50', 'SMA200',  # For backtest DataFrame
-        'SMA_50', 'SMA_200',  # For execute_custom_strategy DataFrame
-        'RSI', 'MACD', 'BB_Upper', 'BB_Lower',
+        'SMA_50', 'SMA_200', 'RSI', 'MACD', 'BB_Upper', 'BB_Lower',
         'SMA_10', 'Signal_Line', 'ATR'
     ]
     
     # Column name mappings (common variations to correct names)
     column_mappings = {
-        'EMA50': 'SMA50',
+        'EMA50': 'SMA_50',
         'EMA_50': 'SMA_50',
-        'EMA200': 'SMA200',
+        'EMA200': 'SMA_200',
         'EMA_200': 'SMA_200',
-        'SMA50': 'SMA50',  # Keep as is for backtest
-        'SMA200': 'SMA200',  # Keep as is for backtest
+        'SMA50': 'SMA_50',
+        'SMA200': 'SMA_200',
         'Model_confidence': None,  # Remove - not a DataFrame column
         'Confidence': None,  # Remove - not a DataFrame column
         'model_confidence': None,

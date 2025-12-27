@@ -1,3 +1,5 @@
+import matplotlib
+matplotlib.use('Agg')  # Force non-interactive backend for background threads
 import mplfinance as mpf
 import pandas as pd
 import os
@@ -42,15 +44,30 @@ def generate_chart(df: pd.DataFrame, symbol: str, interval: str = '1D'):
         # Create plots for overlays
         apds = []
         
-        # SMA 50/200 if available (only include if they have valid values)
+        # SMA 50 - check both naming conventions
+        sma50_col = None
         if 'SMA50' in plot_df.columns:
-            sma50_clean = plot_df['SMA50'].dropna()
+            sma50_col = 'SMA50'
+        elif 'SMA_50' in plot_df.columns:
+            sma50_col = 'SMA_50'
+        
+        if sma50_col:
+            sma50_clean = plot_df[sma50_col].dropna()
             if not sma50_clean.empty:
-                apds.append(mpf.make_addplot(plot_df['SMA50'], color='orange', width=1.5, alpha=0.7))
+                apds.append(mpf.make_addplot(plot_df[sma50_col], color='orange', width=1.5, alpha=0.7))
+        
+        # SMA 200 - check both naming conventions
+        sma200_col = None
         if 'SMA200' in plot_df.columns:
-            sma200_clean = plot_df['SMA200'].dropna()
+            sma200_col = 'SMA200'
+        elif 'SMA_200' in plot_df.columns:
+            sma200_col = 'SMA_200'
+        
+        if sma200_col:
+            sma200_clean = plot_df[sma200_col].dropna()
             if not sma200_clean.empty:
-                apds.append(mpf.make_addplot(plot_df['SMA200'], color='blue', width=1.5, alpha=0.7))
+                apds.append(mpf.make_addplot(plot_df[sma200_col], color='blue', width=1.5, alpha=0.7))
+
         
         output_path = os.path.abspath("chart.png")
         

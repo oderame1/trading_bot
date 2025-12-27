@@ -1,0 +1,21 @@
+[Unit]
+Description=Trading Bot Service
+After=network.target
+
+[Service]
+Type=simple
+User=YOUR_USER
+WorkingDirectory=/path/to/work/space
+Environment="PATH=/usr/local/bin:/usr/bin:/bin"
+EnvironmentFile=/path/to/work/space/.env
+ExecStart=/usr/bin/python3 /path/to/work/space/trade_bot_with_commands.py
+Restart=always
+RestartSec=10
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target
+
+
+

@@ -3,9 +3,11 @@
 .env.local
 .env.*.local
 
-# Security logs
+# Security logs and encryption
 security.log
 *.log
+.encryption_key
+logs/encrypted/
 
 # Python
 __pycache__/

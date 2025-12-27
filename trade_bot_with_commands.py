@@ -7,6 +7,12 @@ Paper trading bot with full remote monitoring, control via Telegram, and AI pred
 import time
 import datetime
 import pytz
+import os
+
+# Set Matplotlib backend to Agg before anything else imports it
+import matplotlib
+matplotlib.use('Agg')
+
 import alpaca_trade_api
 import requests
 import urllib.parse
@@ -34,6 +40,19 @@ try:
     import utils.charting
 except ImportError:
     print("⚠ utils.charting not found")
+
+# Import new modular components
+try:
+    from config import config
+    from trade_journal import journal as trade_journal, log_trade, log_event
+    from bot.shutdown import setup_shutdown_handler
+    from bot.heartbeat import create_heartbeat, HealthChecker
+    MODULES_AVAILABLE = True
+except ImportError as e:
+    print(f"⚠ Some new modules not available: {e}")
+    MODULES_AVAILABLE = False
+    trade_journal = None
+    config = None
 
 import joblib
 
@@ -87,20 +106,35 @@ def setup_logging():
 # Initialize logging
 logger = setup_logging()
 
-# Use shared security helper (centralized implementation)
+# Initialize encrypted security logging
 try:
-    from utils.security import log_security_event
-except Exception:
-    # Fallback in the rare case the helper cannot be imported
-    def log_security_event(event, details, level='info'):
+    from utils.encrypted_logging import setup_encrypted_security_logging, HAS_CRYPTO
+    if HAS_CRYPTO:
+        encrypted_log_path = setup_encrypted_security_logging('trading_bot')
+    else:
+        encrypted_log_path = None
+except ImportError:
+    print("⚠ Encrypted logging module not found")
+    encrypted_log_path = None
+    HAS_CRYPTO = False
+
+# Use shared security helper (centralized implementation)
+def log_security_event(event, details, level='info'):
+    """Default security logger that handles fallbacks internally.
+    Logs to both regular log and encrypted security log."""
+    try:
+        from utils.security import log_security_event as remote_log
+        return remote_log(event, details, level)
+    except Exception:
         msg = f"[SECURITY] {event} - {details}"
         try:
+            temp_logger = logging.getLogger('trading_bot')
             if level == 'warning':
-                logger.warning(msg)
+                temp_logger.warning(msg)
             elif level == 'error':
-                logger.error(msg)
+                temp_logger.error(msg)
             else:
-                logger.info(msg)
+                temp_logger.info(msg)
         except Exception:
             print(msg)
 
@@ -144,6 +178,23 @@ if not all([alpaca_api_key, alpaca_secret_key, telegram_bot_token, telegram_chat
 
 logger.info("API keys and tokens have been configured")
 
+def mask_sensitive_data(text):
+    """Mask sensitive tokens in error messages and logs to prevent credential leakage."""
+    if not text:
+        return text
+    text = str(text)
+    # Mask all sensitive tokens
+    sensitive_tokens = [
+        (telegram_bot_token, "[BOT_TOKEN]"),
+        (telegram_chat_id, "[CHAT_ID]"),
+        (alpaca_api_key, "[ALPACA_KEY]"),
+        (alpaca_secret_key, "[ALPACA_SECRET]"),
+    ]
+    for token, mask in sensitive_tokens:
+        if token and token in text:
+            text = text.replace(token, mask)
+    return text
+
 # ============================================
 # GLOBAL STATE VARIABLES
 # ============================================
@@ -165,13 +216,21 @@ def start_main_loop():
     """
     global bot_running, bot_paused, main_loop_thread
 
-    # If a thread already exists and is alive, don't start another
+    # If a thread already exists and is alive AND bot_running is True, don't start another
     try:
-        if main_loop_thread is not None and main_loop_thread.is_alive():
+        if main_loop_thread is not None and main_loop_thread.is_alive() and bot_running:
             print("▶️ Main loop already running.")
             return
     except Exception:
         # In case thread object is invalid, continue and recreate
+        pass
+
+    # Wait for old thread to finish if it exists
+    if main_loop_thread is not None:
+        try:
+            main_loop_thread.join(timeout=2.0)  # Wait up to 2 seconds for old thread to stop
+        except Exception:
+            pass
         main_loop_thread = None
 
     bot_running = True
@@ -181,6 +240,7 @@ def start_main_loop():
     main_loop_thread = threading.Thread(target=main_bot_loop, daemon=False)
     main_loop_thread.start()
     print("▶️ Main trading loop started in background thread.")
+
 
 
 # Model global variables
@@ -269,7 +329,7 @@ def execute_custom_strategy(symbol='SPY'):
         try:
             pos = api.get_position(symbol)
             qty = int(pos.qty)
-        except:
+        except Exception:
             qty = 0
             
         # Execute Code
@@ -288,6 +348,19 @@ def execute_custom_strategy(symbol='SPY'):
 command_rate_limits = {}  # {user_id: [timestamps]}
 MAX_COMMANDS_PER_MINUTE = 10
 MAX_MESSAGE_LENGTH = 1000
+
+# Security: Large trade confirmation threshold
+MAX_AUTO_TRADE_VALUE = 5000  # Trades above this $ value require manual confirmation
+MAX_POSITION_PERCENT = 0.25  # Max 25% of portfolio in single trade
+
+# Security: Query sandboxing - only allow these operations in pandas queries
+ALLOWED_QUERY_OPERATORS = {'>', '<', '>=', '<=', '==', '!=', '&', '|', '(', ')', 'and', 'or', 'not'}
+ALLOWED_QUERY_COLUMNS = {
+    'close', 'open', 'high', 'low', 'volume',
+    'SMA_10', 'SMA_50', 'SMA_200', 'SMA50', 'SMA200',
+    'RSI', 'MACD', 'Signal_Line', 'ATR',
+    'BB_Upper', 'BB_Lower', 'BB_MA'
+}
 
 def check_rate_limit(user_id):
     """Check if user has exceeded rate limit"""
@@ -318,6 +391,74 @@ def sanitize_input(text):
     text = text.strip()[:MAX_MESSAGE_LENGTH]
     
     return text if text else None
+
+def validate_query_safety(query):
+    """
+    Validate that a pandas query only contains safe operations.
+    Returns (is_safe, error_message)
+    """
+    if not query:
+        return False, "Empty query"
+    
+    # Check for dangerous patterns
+    dangerous_patterns = [
+        '__', 'import', 'exec', 'eval', 'open(', 'file', 'os.', 'sys.',
+        'subprocess', 'shell', 'system', 'popen', 'lambda', 'compile',
+        'globals', 'locals', 'getattr', 'setattr', 'delattr', 'builtins'
+    ]
+    
+    query_lower = query.lower()
+    for pattern in dangerous_patterns:
+        if pattern in query_lower:
+            log_security_event("BLOCKED_DANGEROUS_QUERY", f"Pattern '{pattern}' found in query: {query[:100]}", level='warning')
+            return False, f"Query contains blocked pattern: {pattern}"
+    
+    # Extract column names from query and validate against whitelist
+    # Simple regex to find potential column references (re is already imported at top)
+    tokens = re.findall(r'\b[a-zA-Z_][a-zA-Z0-9_]*\b', query)
+    
+    # Filter out operators and numbers
+    for token in tokens:
+        if token.lower() in {'and', 'or', 'not', 'true', 'false'}:
+            continue
+        if token not in ALLOWED_QUERY_COLUMNS and not token.replace('.', '').isdigit():
+            # Could be an unknown column - log but allow with warning
+            log_security_event("UNKNOWN_QUERY_COLUMN", f"Unknown column '{token}' in query", level='info')
+    
+    return True, None
+
+def check_trade_value_limit(symbol, qty, action):
+    """
+    Check if trade value exceeds auto-trade limit.
+    Returns (needs_confirmation, trade_value, message)
+    """
+    try:
+        # Get current price
+        latest_trade = api.get_latest_trade(symbol)
+        current_price = float(latest_trade.price)
+        trade_value = current_price * qty
+        
+        # Get account equity for percentage check
+        account = api.get_account()
+        equity = float(account.equity)
+        position_percent = trade_value / equity if equity > 0 else 1.0
+        
+        # Check thresholds
+        if trade_value > MAX_AUTO_TRADE_VALUE:
+            msg = f"⚠️ Large trade detected: ${trade_value:.2f} ({position_percent:.1%} of portfolio)"
+            log_security_event("LARGE_TRADE_FLAGGED", f"{action} {qty} {symbol} @ ${current_price:.2f} = ${trade_value:.2f}")
+            return True, trade_value, msg
+        
+        if position_percent > MAX_POSITION_PERCENT:
+            msg = f"⚠️ Large position: {position_percent:.1%} of portfolio (limit: {MAX_POSITION_PERCENT:.0%})"
+            log_security_event("LARGE_POSITION_FLAGGED", f"{action} {qty} {symbol} = {position_percent:.1%} of portfolio")
+            return True, trade_value, msg
+        
+        return False, trade_value, None
+        
+    except Exception as e:
+        log_security_event("TRADE_VALUE_CHECK_ERROR", str(e), level='warning')
+        return False, 0, None  # Allow trade if we can't check (fail open for paper trading)
 
 # ============================================
 # COMMAND HANDLING
@@ -650,10 +791,15 @@ def get_telegram_updates(offset=None):
     params = {"timeout": 30, "offset": offset, "allowed_updates": ["message", "callback_query"]}
     
     try:
-        response = requests.get(url, params=params, timeout=35)
+        response = requests.get(url, params=params, timeout=45) # Increased timeout slightly above server-side timeout
+        response.raise_for_status()
         return response.json()
+    except requests.exceptions.Timeout:
+        # Normal for long polling if no updates
+        return None
     except Exception as e:
-        print(f"Error getting Telegram updates: {e}")
+        # Mask sensitive tokens in error messages for security
+        print(f"Error getting Telegram updates: {mask_sensitive_data(e)}")
         return None
 
 # ============================================
@@ -781,9 +927,11 @@ def handle_chart_command():
     try:
         send_telegram_message("📊 Generating chart...")
         
-        # Fetch recent market data
+        # Fetch recent market data (use date range for free Alpaca tier)
         try:
-            bars = api.get_bars(symbol, '1D', limit=200, feed='iex').df
+            end_date = datetime.date.today()
+            start_date = end_date - datetime.timedelta(days=250)
+            bars = api.get_bars(symbol, '1D', start=start_date.strftime('%Y-%m-%d'), end=end_date.strftime('%Y-%m-%d'), feed='iex').df
         except Exception as e:
             error_msg = f"❌ Error fetching data: {e}"
             print(f"Chart command error: {error_msg}")
@@ -797,8 +945,8 @@ def handle_chart_command():
             bars.index = pd.to_datetime(bars.index)
         
         # Calculate indicators for chart
-        bars['SMA50'] = bars['close'].rolling(50).mean()
-        bars['SMA200'] = bars['close'].rolling(200).mean()
+        bars['SMA_50'] = bars['close'].rolling(50).mean()
+        bars['SMA_200'] = bars['close'].rolling(200).mean()
         
         # Generate chart
         chart_path = None
@@ -817,15 +965,15 @@ def handle_chart_command():
         if chart_path and os.path.exists(chart_path):
             # Get current price info
             latest_price = bars['close'].iloc[-1]
-            sma50_val = bars['SMA50'].iloc[-1] if not pd.isna(bars['SMA50'].iloc[-1]) else None
-            sma200_val = bars['SMA200'].iloc[-1] if not pd.isna(bars['SMA200'].iloc[-1]) else None
+            sma50_val = bars['SMA_50'].iloc[-1] if not pd.isna(bars['SMA_50'].iloc[-1]) else None
+            sma200_val = bars['SMA_200'].iloc[-1] if not pd.isna(bars['SMA_200'].iloc[-1]) else None
             
             caption = f"📊 {symbol} Daily Chart\n\n"
             caption += f"Current Price: ${latest_price:.2f}\n"
             if sma50_val:
-                caption += f"SMA50: ${sma50_val:.2f}\n"
+                caption += f"SMA_50: ${sma50_val:.2f}\n"
             if sma200_val:
-                caption += f"SMA200: ${sma200_val:.2f}\n"
+                caption += f"SMA_200: ${sma200_val:.2f}\n"
             caption += f"\nLast 60 days shown"
             
             # Verify file is readable and has content
@@ -925,16 +1073,20 @@ def handle_help_command():
         f"/pause - Pause trading\n"
         f"/resume - Resume trading\n"
         f"/stop - Stop bot\n"
+        f"/start - Start bot\n"
+        f"/confirm - Confirm strategy\n"
+        f"/reset - Reset strategy\n"
         f"/help - Show menu\n"
     )
     return help_msg
+
 
 # ============================================
 # TELEGRAM COMMAND LISTENER (runs in thread)
 # ============================================
 def telegram_command_listener():
     """Listen for Telegram commands in background"""
-    global bot_running, pending_strategy_logic, pending_trade_signal
+    global bot_running, bot_paused, pending_strategy_logic, pending_trade_signal, main_loop_thread
     
     print("🎧 Telegram command listener started...")
     offset = None
@@ -992,7 +1144,7 @@ def telegram_command_listener():
                                             send_telegram_message(f"⏭ Trade skipped: Position already exists ({existing_pos.qty} shares)")
                                             pending_trade_signal = None
                                             continue
-                                    except:
+                                    except Exception:
                                         pass  # No position exists, proceed
                                 
                                 if s_action == "BUY":
@@ -1064,9 +1216,11 @@ def telegram_command_listener():
                                 print(f"🔍 DEBUG: Starting backtest for: '{pending_strategy_logic}'")
                                 send_telegram_message(f"🧪 Backtesting: '{pending_strategy_logic}'...")
                                 try:
-                                    # 1. Get Data & Indicators first
+                                    # 1. Get Data & Indicators first (use date range for free Alpaca tier)
                                     print(f"🔍 DEBUG: Fetching market data...")
-                                    bars = api.get_bars("SPY", '1D', limit=200, feed='iex').df
+                                    end_date = datetime.date.today()
+                                    start_date = end_date - datetime.timedelta(days=400)
+                                    bars = api.get_bars("SPY", '1D', start=start_date.strftime('%Y-%m-%d'), end=end_date.strftime('%Y-%m-%d'), feed='iex').df
                                     if bars.empty:
                                         error_msg = "❌ No data for backtest. Please check API connection."
                                         print(f"🔍 DEBUG: {error_msg}")
@@ -1074,8 +1228,8 @@ def telegram_command_listener():
                                     else:
                                         print(f"🔍 DEBUG: Data fetched. Rows: {len(bars)}")
                                         # Add Indicators
-                                        bars['SMA50'] = bars['close'].rolling(50).mean()
-                                        bars['SMA200'] = bars['close'].rolling(200).mean()
+                                        bars['SMA_50'] = bars['close'].rolling(50).mean()
+                                        bars['SMA_200'] = bars['close'].rolling(200).mean()
                                         delta = bars['close'].diff()
                                         gain = delta.where(delta > 0, 0)
                                         loss = -delta.where(delta < 0, 0)
@@ -1091,7 +1245,31 @@ def telegram_command_listener():
                                         
                                         # 2. Convert strategy to query or code
                                         print(f"🔍 DEBUG: Converting strategy to pandas query...")
-                                        if not strategy_agent:
+                                        
+                                        # Check if this is an immediate action strategy (no entry condition)
+                                        immediate_action_keywords = ['buy now', 'sell now', 'buy at market', 'sell at market', 
+                                                                      'at market price', 'shares now', 'execute now',
+                                                                      'buy spy', 'sell spy', 'buy aapl', 'buy stock']
+                                        strategy_lower = pending_strategy_logic.lower()
+                                        is_immediate_action = any(kw in strategy_lower for kw in immediate_action_keywords)
+                                        
+                                        # Also check if there's no conditional logic (when, if, while)
+                                        conditional_keywords = ['when', 'if ', 'while', 'whenever', '<', '>', '=', 'crosses', 'above', 'below']
+                                        has_condition = any(kw in strategy_lower for kw in conditional_keywords)
+                                        
+                                        if is_immediate_action and not has_condition:
+                                            # This is an immediate action strategy - cannot backtest
+                                            info_msg = (
+                                                "ℹ️ **Backtest Not Applicable**\n\n"
+                                                "Your strategy is an immediate action (buy/sell now) with no entry condition.\n"
+                                                "There's nothing to backtest!\n\n"
+                                                "✅ **Your Strategy is Ready:**\n"
+                                                f"'{pending_strategy_logic}'\n\n"
+                                                "Click **Activate** to enable this strategy, then use /start to begin trading."
+                                            )
+                                            print(f"🔍 DEBUG: Immediate action strategy detected - backtest not applicable")
+                                            send_telegram_message(info_msg)
+                                        elif not strategy_agent:
                                             error_msg = "❌ Strategy agent not available. Please check strategy_agent.py"
                                             print(f"🔍 DEBUG: {error_msg}")
                                             send_telegram_message(error_msg)
@@ -1101,12 +1279,12 @@ def telegram_command_listener():
                                             print(f"🔍 DEBUG: Query result type: {type(query_result)}, value: {query_result}")
                                             
                                             if not query_result:
-                                                error_msg = "❌ Backtest failed: Could not convert strategy to query.\n\nPossible reasons:\n• Strategy uses operations like .rolling(), .shift(), or .mean() which are not supported\n• Strategy is too complex\n• Please simplify to use only basic column comparisons (e.g., 'RSI < 30 & close > SMA200')"
+                                                error_msg = "❌ Backtest failed: Could not convert strategy to query.\n\nPossible reasons:\n• Strategy uses operations like .rolling(), .shift(), or .mean() which are not supported\n• Strategy is too complex\n• Please simplify to use only basic column comparisons (e.g., 'RSI < 30 & close > SMA_200')"
                                                 print(f"🔍 DEBUG: {error_msg}")
                                                 send_telegram_message(error_msg)
                                             elif isinstance(query_result, dict) and query_result.get('type') == 'code':
                                                 # Complex code execution is DISABLED for safety
-                                                error_msg = "❌ Complex strategies with Python code are disabled for safety.\n\nPlease simplify your strategy to use only basic comparisons:\n• Use existing columns: close, open, high, low, volume, RSI, MACD, SMA50, SMA200, BB_Upper, BB_Lower\n• Use simple comparisons: >, <, >=, <=, ==\n• Use AND (&) and OR (|) operators\n\nExample: '(RSI < 30) & (close > SMA200)'"
+                                                error_msg = "❌ Complex strategies with Python code are disabled for safety.\n\nPlease simplify your strategy to use only basic comparisons:\n• Use existing columns: close, open, high, low, volume, RSI, MACD, SMA_50, SMA_200, BB_Upper, BB_Lower\n• Use simple comparisons: >, <, >=, <=, ==\n• Use AND (&) and OR (|) operators\n\nExample: '(RSI < 30) & (close > SMA_200)'"
                                                 print(f"🔍 DEBUG: Complex code execution blocked for safety")
                                                 send_telegram_message(error_msg)
                                             else:
@@ -1130,10 +1308,12 @@ def telegram_command_listener():
                                                 if missing_columns:
                                                     # Try to map common variations
                                                     column_fixes = {
-                                                        'SMA_50': 'SMA50',
-                                                        'SMA_200': 'SMA200',
-                                                        'EMA50': 'SMA50',
-                                                        'EMA200': 'SMA200',
+                                                        'SMA50': 'SMA_50',
+                                                        'SMA200': 'SMA_200',
+                                                        'EMA50': 'SMA_50',
+                                                        'EMA200': 'SMA_200',
+                                                        'EMA_50': 'SMA_50',
+                                                        'EMA_200': 'SMA_200',
                                                         'Model_confidence': None,  # Remove
                                                         'Confidence': None,  # Remove
                                                     }
@@ -1167,17 +1347,24 @@ def telegram_command_listener():
                                                     print(f"🔍 DEBUG: Missing columns: {missing_columns}")
                                                     send_telegram_message(error_msg)
                                                 else:
-                                                    # Execute query
-                                                    try:
-                                                        matches = bars.query(query)
-                                                        count = len(matches)
-                                                        result_msg = f"📊 **Backtest Results**\n\nQuery: `{query}`\n\nMatches found (last 200 days): **{count}**\n\n(Note: This is a simple signal count, not full PnL simulation)."
-                                                        print(f"🔍 DEBUG: Query executed successfully. Matches: {count}")
-                                                        send_telegram_message(result_msg)
-                                                    except Exception as qe:
-                                                        error_msg = f"❌ Query Execution Error: {qe}\n\nQuery: `{query}`\n\nAvailable columns: {', '.join(sorted(actual_columns))}"
-                                                        print(f"🔍 DEBUG: Query execution failed: {qe}")
+                                                    # Security: Validate query safety before execution
+                                                    is_safe, safety_error = validate_query_safety(query)
+                                                    if not is_safe:
+                                                        error_msg = f"🔒 Query Blocked (Security): {safety_error}\n\nQuery: `{query[:200]}`"
+                                                        print(f"🔍 DEBUG: Query blocked by security check: {safety_error}")
                                                         send_telegram_message(error_msg)
+                                                    else:
+                                                        # Execute query
+                                                        try:
+                                                            matches = bars.query(query)
+                                                            count = len(matches)
+                                                            result_msg = f"📊 **Backtest Results**\n\nQuery: `{query}`\n\nMatches found (last 200 days): **{count}**\n\n(Note: This is a simple signal count, not full PnL simulation)."
+                                                            print(f"🔍 DEBUG: Query executed successfully. Matches: {count}")
+                                                            send_telegram_message(result_msg)
+                                                        except Exception as qe:
+                                                            error_msg = f"❌ Query Execution Error: {mask_sensitive_data(qe)}\n\nQuery: `{query}`\n\nAvailable columns: {', '.join(sorted(actual_columns))}"
+                                                            print(f"🔍 DEBUG: Query execution failed: {qe}")
+                                                            send_telegram_message(error_msg)
                                                 
                                 except Exception as e:
                                     import traceback
@@ -1259,6 +1446,8 @@ def telegram_command_listener():
                             response = handle_resume_command()
                         elif text == '/stop':
                             response = handle_stop_command()
+                        elif text == '/start':
+                            response = handle_start_command()
                         elif text == '/confirm':
                             response = handle_confirm_command()
                         elif text == '/reset':
@@ -1330,6 +1519,8 @@ def calculate_position_size(confidence, equity, price):
     allocation_dollars = equity * fractional_kelly
     
     # Convert to shares (Rule 5: whole shares only)
+    if price <= 0:
+        return 0
     shares = int(allocation_dollars / price)
     
     # Rule 6: Hard cap at 100 shares
@@ -1412,12 +1603,14 @@ def implement_strategy():
         
         # Let's do a quick context fetch (simplified)
         try:
-            bars = api.get_bars(symbol, '1D', limit=200, feed='iex').df
+            end_date = datetime.date.today()
+            start_date = end_date - datetime.timedelta(days=400)
+            bars = api.get_bars(symbol, '1D', start=start_date.strftime('%Y-%m-%d'), end=end_date.strftime('%Y-%m-%d'), feed='iex').df
             if not bars.empty:
                 current_price = bars['close'].iloc[-1]
                 # Calculate basic indicators for context
-                bars['SMA50'] = bars['close'].rolling(50).mean()
-                bars['SMA200'] = bars['close'].rolling(200).mean()
+                bars['SMA_50'] = bars['close'].rolling(50).mean()
+                bars['SMA_200'] = bars['close'].rolling(200).mean()
                 rsi_period = 14
                 delta = bars['close'].diff()
                 gain = delta.where(delta > 0, 0)
@@ -1428,10 +1621,23 @@ def implement_strategy():
                 rsi = 100 - (100 / (1 + rs))
                 
                 last_rsi = rsi.iloc[-1]
-                last_sma50 = bars['SMA50'].iloc[-1]
-                last_sma200 = bars['SMA200'].iloc[-1]
+                last_sma50 = bars['SMA_50'].iloc[-1]
+                last_sma200 = bars['SMA_200'].iloc[-1]
                 
-                context_str = f"Symbol: {symbol}\nPrice: {current_price:.2f}\nRSI: {last_rsi:.2f}\nSMA50: {last_sma50:.2f}\nSMA200: {last_sma200:.2f}"
+                # Check for NaNs and provide descriptive strings
+                rsi_str = f"{last_rsi:.2f}" if not pd.isna(last_rsi) else "Loading..."
+                sma50_str = f"{last_sma50:.2f}" if not pd.isna(last_sma50) else "Loading..."
+                sma200_str = f"{last_sma200:.2f}" if not pd.isna(last_sma200) else "Loading..."
+                
+                context_str = (
+                    f"Symbol: {symbol}\n"
+                    f"Price: {current_price:.2f}\n"
+                    f"RSI: {rsi_str}\n"
+                    f"SMA_50: {sma50_str}\n"
+                    f"SMA_200: {sma200_str}\n"
+                    f"SMA50: {sma50_str}\n"
+                    f"SMA200: {sma200_str}"
+                )
                 
                 # Call Agent
                 decision = strategy_agent.evaluate_strategy(active_strategy_text, context_str)
@@ -1449,7 +1655,7 @@ def implement_strategy():
                     global pending_trade_signal
                     try:
                         pos = api.get_position(symbol).qty
-                    except:
+                    except Exception:
                         pos = 0
                     
                     # Rule 9: If position already exists, skip opening new one
@@ -1486,13 +1692,23 @@ def implement_strategy():
                         equity = float(account.equity)
                         allocation_pct = (qty * current_price / equity) * 100
                         
+                        # Security: Check if trade exceeds value limits
+                        needs_confirm, trade_value, limit_msg = check_trade_value_limit(symbol, qty, "BUY")
+                        if needs_confirm:
+                            pending_trade_signal["large_trade_warning"] = limit_msg
+                        
                         msg = (f"🚨 **AI SIGNAL: BUY**\n\n"
                                f"Reason: {reason}\n"
                                f"Confidence: {ai_confidence:.1%}\n"
                                f"Position Size: {qty} shares @ ${current_price:.2f}\n"
                                f"Allocation: ${qty * current_price:.2f} ({allocation_pct:.2f}% of equity)\n"
-                               f"Risk: SL -{sl_pct*100:.1f}%, TP +{tp_pct*100:.1f}%\n\n"
-                               f"Execute Trade?")
+                               f"Risk: SL -{sl_pct*100:.1f}%, TP +{tp_pct*100:.1f}%\n")
+                        
+                        # Add large trade warning if applicable
+                        if needs_confirm:
+                            msg += f"\n{limit_msg}\n"
+                        
+                        msg += "\nExecute Trade?"
                                
                         btns = {"inline_keyboard": [[
                             {"text": "✅ YES (Buy)", "callback_data": "trade_yes"},
@@ -1503,10 +1719,21 @@ def implement_strategy():
                             send_telegram_photo_buttons(msg, chart_path, btns)
                         else:
                             send_telegram_buttons(msg, btns)
+
                         
                     elif signal == "SELL" and int(pos) > 0:
                         pending_trade_signal = {"symbol": symbol, "action": "SELL", "qty": int(pos)}
-                        msg = f"🚨 **AI SIGNAL: SELL**\n\nReason: {reason}\nExecute Trade?"
+                        
+                        # Security: Check if trade exceeds value limits
+                        needs_confirm, trade_value, limit_msg = check_trade_value_limit(symbol, int(pos), "SELL")
+                        if needs_confirm:
+                            pending_trade_signal["large_trade_warning"] = limit_msg
+                        
+                        msg = f"🚨 **AI SIGNAL: SELL**\n\nReason: {reason}\n"
+                        if needs_confirm:
+                            msg += f"\n{limit_msg}\n"
+                        msg += "\nExecute Trade?"
+                        
                         btns = {"inline_keyboard": [[
                             {"text": "✅ YES (Sell)", "callback_data": "trade_yes"},
                             {"text": "🚫 NO", "callback_data": "trade_no"}
@@ -1516,6 +1743,7 @@ def implement_strategy():
                             send_telegram_photo_buttons(msg, chart_path, btns)
                         else:
                             send_telegram_buttons(msg, btns)
+
             
             return # End cycle (wait for user)
             
@@ -1546,7 +1774,7 @@ def implement_strategy():
             position = api.get_position(symbol)
             has_position = True
             print(f"  Current position: {position.qty} shares")
-        except:
+        except Exception:
             position = None
             has_position = False
             print("  No current position.")
@@ -1731,6 +1959,18 @@ def main_bot_loop():
 # MAIN EXECUTION
 # ============================================
 if __name__ == "__main__":
+    # Log startup event
+    if trade_journal:
+        log_event("BOT_STARTUP", f"Bot starting at {datetime.datetime.now().isoformat()}")
+    
+    # Setup graceful shutdown handler
+    if MODULES_AVAILABLE:
+        try:
+            shutdown_handler = setup_shutdown_handler()
+            print("✓ Graceful shutdown handler registered")
+        except Exception as e:
+            print(f"⚠ Shutdown handler setup failed: {e}")
+    
     # Send startup message with available commands
     startup_msg = (
         f"🤖 AI TRADING BOT STARTED (ADVANCED)\n"
@@ -1742,6 +1982,29 @@ if __name__ == "__main__":
         f"/predict - Get AI Price Prediction\n"
     )
     send_telegram_message(startup_msg)
+    
+    # Setup heartbeat monitoring
+    heartbeat = None
+    if MODULES_AVAILABLE and config and config.monitoring.enable_heartbeat:
+        try:
+            def get_status_for_heartbeat():
+                """Get status string for heartbeat messages"""
+                try:
+                    account = api.get_account()
+                    equity = float(account.equity)
+                    return f"Running: {bot_running} | Paused: {bot_paused} | Equity: ${equity:,.2f}"
+                except Exception:
+                    return f"Running: {bot_running} | Paused: {bot_paused}"
+            
+            heartbeat = create_heartbeat(
+                interval_hours=config.monitoring.heartbeat_interval_hours,
+                send_func=send_telegram_message,
+                status_func=get_status_for_heartbeat
+            )
+            heartbeat.start()
+            print(f"✓ Heartbeat started (every {config.monitoring.heartbeat_interval_hours}h)")
+        except Exception as e:
+            print(f"⚠ Heartbeat setup failed: {e}")
     
     # Start Telegram command listener in background thread
     listener_thread = threading.Thread(target=telegram_command_listener, daemon=True)
@@ -1770,5 +2033,21 @@ if __name__ == "__main__":
         print("\n🛑 Shutdown requested by user. Stopping bot...")
         bot_running = False
         bot_paused = True
+        
+        # Stop heartbeat
+        if heartbeat:
+            heartbeat.stop()
+        
+        # Log shutdown
+        if trade_journal:
+            log_event("BOT_SHUTDOWN", "Graceful shutdown via keyboard interrupt")
+        
+        # Send shutdown notification
+        try:
+            send_telegram_message("🛑 Bot shutting down (keyboard interrupt)")
+        except Exception:
+            pass
+        
         # Give threads a moment to finish
         time.sleep(2)
+        print("✓ Shutdown complete")
